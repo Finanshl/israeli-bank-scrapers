@@ -52,6 +52,7 @@ async function handleTwoFactor(page: Page, isHeadless: boolean, otpCodeRetriever
         await clickButton(page, '#send-otp-btn');
         await page.waitForSelector('#otp', { visible: true });
         await fillInput(page, '#otp', await otpCodeRetriever());
+        await page.keyboard.press('Enter');
       } else if (isHeadless) {
         debug('2FA screen detected in headless mode - cannot proceed without user interaction');
         throw new Error('2FA required - cannot complete in headless mode. Please run with showBrowser: true');
