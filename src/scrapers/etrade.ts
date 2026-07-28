@@ -3,6 +3,7 @@ import { DOLLAR_CURRENCY } from '../constants';
 import { getDebug } from '../helpers/debug';
 import { clickButton, fillInput } from '../helpers/elements-interactions';
 import { waitForRedirect, waitForUrl } from '../helpers/navigation';
+import { waitUntil } from '../helpers/waiting';
 import { type TransactionsAccount, type Security } from '../transactions';
 import { BaseScraperWithBrowser, LoginResults, type PossibleLoginResults } from './base-scraper-with-browser';
 
@@ -10,6 +11,7 @@ const debug = getDebug('etrade');
 
 const OTP_PAGE_URL = /\/etx\/pxy\/login\/(?:sendotpcode|verifyotpcode|step-up)(?:[/?#]|$)/i;
 const ACCOUNTS_PAGE_URL = /\/etx\/hw\/(?:accounts|v2\/accountshome)(?:[/?#]|$)/i;
+const MAX_OTP_ATTEMPTS = 3;
 
 // Helper function to round to 2 decimal places
 function roundToTwoDecimals(value: number): number {
@@ -50,9 +52,42 @@ async function handleTwoFactor(page: Page, isHeadless: boolean, otpCodeRetriever
         debug('2FA screen detected - requesting and entering OTP code');
         await page.waitForSelector('#send-otp-btn', { visible: true });
         await clickButton(page, '#send-otp-btn');
-        await page.waitForSelector('#otp', { visible: true });
-        await fillInput(page, '#otp', await otpCodeRetriever());
-        await page.keyboard.press('Enter');
+
+        for (let attempt = 1; attempt <= MAX_OTP_ATTEMPTS; attempt++) {
+          await page.waitForSelector('#otp', { visible: true });
+          await fillInput(page, '#otp', await otpCodeRetriever());
+          await page.click('#Yes');
+          await page.keyboard.press('Enter');
+
+          const verificationResult = await waitUntil(
+            async () => {
+              if (ACCOUNTS_PAGE_URL.test(page.url())) {
+                return 'success';
+              }
+              const errorIsVisible = await page
+                .$eval('#label-error-otp', element => {
+                  const style = window.getComputedStyle(element);
+                  return style.display !== 'none' && style.visibility !== 'hidden';
+                })
+                .catch(() => false);
+              return errorIsVisible ? 'invalid' : false;
+            },
+            'waiting for OTP verification',
+            30000,
+          );
+
+          if (verificationResult === 'success') {
+            break;
+          }
+
+          if (attempt === MAX_OTP_ATTEMPTS) {
+            throw new Error('OTP verification failed after maximum retry attempts');
+          }
+
+          debug('OTP verification failed - requesting a new code');
+          await page.waitForSelector('#resend-otp-btn', { visible: true });
+          await clickButton(page, '#resend-otp-btn');
+        }
       } else if (isHeadless) {
         debug('2FA screen detected in headless mode - cannot proceed without user interaction');
         throw new Error('2FA required - cannot complete in headless mode. Please run with showBrowser: true');
