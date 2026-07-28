@@ -11,7 +11,7 @@ const debug = getDebug('etrade');
 
 const OTP_PAGE_URL = /\/etx\/pxy\/login\/(?:sendotpcode|verifyotpcode|step-up)(?:[/?#]|$)/i;
 const ACCOUNTS_PAGE_URL = /\/etx\/hw\/(?:accounts|v2\/accountshome)(?:[/?#]|$)/i;
-const MAX_OTP_ATTEMPTS = 3;
+const MAX_OTP_ATTEMPTS = 2;
 
 // Helper function to round to 2 decimal places
 function roundToTwoDecimals(value: number): number {
