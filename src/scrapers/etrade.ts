@@ -1,11 +1,15 @@
 import { type Page } from 'puppeteer';
 import { DOLLAR_CURRENCY } from '../constants';
 import { getDebug } from '../helpers/debug';
-import { waitForRedirect } from '../helpers/navigation';
+import { clickButton, fillInput } from '../helpers/elements-interactions';
+import { waitForRedirect, waitForUrl } from '../helpers/navigation';
 import { type TransactionsAccount, type Security } from '../transactions';
 import { BaseScraperWithBrowser, LoginResults, type PossibleLoginResults } from './base-scraper-with-browser';
 
 const debug = getDebug('etrade');
+
+const OTP_PAGE_URL = /\/etx\/pxy\/login\/(?:sendotpcode|verifyotpcode|step-up)(?:[/?#]|$)/i;
+const ACCOUNTS_PAGE_URL = /\/etx\/hw\/(?:accounts|v2\/accountshome)(?:[/?#]|$)/i;
 
 // Helper function to round to 2 decimal places
 function roundToTwoDecimals(value: number): number {
@@ -31,59 +35,35 @@ function createLoginFields(credentials: ScraperSpecificCredentials) {
   ];
 }
 
-async function handleTwoFactor(page: Page, isHeadless: boolean) {
+async function handleTwoFactor(page: Page, isHeadless: boolean, otpCodeRetriever?: () => Promise<string>) {
   debug('Checking for 2FA screen');
 
   try {
     // Check if we're on a 2FA page by looking at the URL
-    let currentUrl = page.url();
+    const currentUrl = page.url();
     debug('Current URL after redirect: %s', currentUrl);
 
-    const is2FAPage =
-      currentUrl === 'https://us.etrade.com/etx/pxy/login/sendotpcode' ||
-      currentUrl === 'https://us.etrade.com/etx/pxy/login/verifyotpcode';
+    const is2FAPage = OTP_PAGE_URL.test(currentUrl);
 
     if (is2FAPage) {
-      if (isHeadless) {
+      if (otpCodeRetriever) {
+        debug('2FA screen detected - requesting and entering OTP code');
+        await page.waitForSelector('#send-otp-btn', { visible: true });
+        await clickButton(page, '#send-otp-btn');
+        await page.waitForSelector('#otp', { visible: true });
+        await fillInput(page, '#otp', await otpCodeRetriever());
+      } else if (isHeadless) {
         debug('2FA screen detected in headless mode - cannot proceed without user interaction');
         throw new Error('2FA required - cannot complete in headless mode. Please run with showBrowser: true');
       }
 
-      debug('2FA screen detected - waiting for user to complete 2FA');
-      debug('User has 2 minutes to send and enter the code');
-
-      // Wait up to 2 minutes for the user to complete 2FA
-      const maxWaitTime = 120000; // 120 seconds
-      const checkInterval = 2000; // Check every 2 seconds
-      const startTime = Date.now();
-
-      while (Date.now() - startTime < maxWaitTime) {
-        // Check if we've successfully navigated to the accounts page
-        currentUrl = page.url();
-        if (currentUrl.includes('/etx/hw/accounts') || currentUrl.includes('/etx/hw/v2/accountshome')) {
-          debug('2FA completed successfully - redirected to accounts page');
-          return;
-        }
-
-        // Check if we're still on 2FA page
-        const stillOn2FA =
-          currentUrl === 'https://us.etrade.com/etx/pxy/login/sendotpcode' ||
-          currentUrl === 'https://us.etrade.com/etx/pxy/login/verifyotpcode';
-
-        if (!stillOn2FA) {
-          debug('2FA page changed - checking for success');
-          // Give it a moment to redirect
-          await new Promise(resolve => setTimeout(resolve, 2000));
-          return;
-        }
-
-        // Wait before next check
-        await new Promise(resolve => setTimeout(resolve, checkInterval));
-        debug('Still waiting for 2FA completion... (%d seconds elapsed)', Math.floor((Date.now() - startTime) / 1000));
+      if (!otpCodeRetriever) {
+        debug('2FA screen detected - waiting for user to complete 2FA');
+        debug('User has 2 minutes to send and enter the code');
       }
 
-      debug('2FA timeout - user did not complete 2FA within 60 seconds');
-      throw new Error('2FA timeout - please complete 2FA within 60 seconds');
+      await waitForUrl(page, ACCOUNTS_PAGE_URL, 120000);
+      debug('2FA completed successfully - redirected to accounts page');
     } else {
       debug('No 2FA screen detected, proceeding normally');
     }
@@ -211,7 +191,7 @@ async function fetchAccountData(page: Page) {
     debug('Navigating to initial account to count total accounts');
 
     try {
-      await page.goto(initialUrl, { waitUntil: 'networkidle2', timeout: 60000 });
+      await page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
     } catch (error) {
       debug('Initial navigation failed: %s', error);
       throw error;
@@ -259,7 +239,7 @@ async function fetchAccountData(page: Page) {
       // Skip navigation for the first account since we're already there
       if (accountIndex !== 0) {
         try {
-          await page.goto(stockPlanUrl, { waitUntil: 'networkidle2', timeout: 60000 });
+          await page.goto(stockPlanUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
         } catch (error) {
           debug('Navigation failed for accountIndex %d: %s', accountIndex, error);
           continue;
@@ -400,7 +380,7 @@ async function fetchAccountData(page: Page) {
   };
 }
 
-type ScraperSpecificCredentials = { username: string; password: string };
+type ScraperSpecificCredentials = { username: string; password: string; otpCodeRetriever?: () => Promise<string> };
 
 class ETradeScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
   get baseUrl() {
@@ -415,7 +395,7 @@ class ETradeScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
       postAction: async () => {
         await waitForRedirect(this.page);
         const isHeadless = !(this.options as any).showBrowser;
-        await handleTwoFactor(this.page, isHeadless);
+        await handleTwoFactor(this.page, isHeadless, credentials.otpCodeRetriever);
       },
       possibleResults: getPossibleLoginResults(this.baseUrl),
     };

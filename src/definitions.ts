@@ -104,7 +104,7 @@ export const SCRAPERS = {
   },
   [CompanyTypes.etrade]: {
     name: 'E-Trade',
-    loginFields: ['username', PASSWORD_FIELD],
+    loginFields: ['username', PASSWORD_FIELD, 'otpCodeRetriever'],
   },
 };
 
