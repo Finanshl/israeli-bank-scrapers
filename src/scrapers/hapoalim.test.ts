@@ -15,6 +15,7 @@ describe('Hapoalim legacy scraper', () => {
     expect(SCRAPERS.hapoalim).toBeDefined();
     expect(SCRAPERS.hapoalim.loginFields).toContain('userCode');
     expect(SCRAPERS.hapoalim.loginFields).toContain('password');
+    expect(SCRAPERS.hapoalim.loginFields).toContain('otpCodeRetriever');
   });
 
   maybeTestCompanyAPI(COMPANY_ID, config => config.companyAPI.invalidPassword)(

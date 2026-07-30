@@ -4,7 +4,6 @@ import { randomUUID } from 'crypto';
 import { SHEKEL_CURRENCY } from '../constants';
 import { getDebug } from '../helpers/debug';
 import { fetchGetWithinPage, fetchPostWithinPage } from '../helpers/fetch';
-import { waitForRedirect } from '../helpers/navigation';
 import { waitUntil } from '../helpers/waiting';
 import {
   type Transaction,
@@ -20,6 +19,14 @@ import { getRawTransaction } from '../helpers/transactions';
 const debug = getDebug('hapoalim');
 
 const DATE_FORMAT = 'YYYYMMDD';
+const OTP_MODAL_SELECTOR = 'auth-otp-login';
+const OTP_INPUT_SELECTOR = `${OTP_MODAL_SELECTOR} input[data-testid="separated-0"]`;
+const OTP_ERROR_SELECTOR = `${OTP_MODAL_SELECTOR} .errors-rb [role="alert"]`;
+const OTP_SUBMIT_SELECTOR = `${OTP_MODAL_SELECTOR} .modal-footer button[type="submit"]`;
+const OTP_RESEND_SELECTOR = `${OTP_MODAL_SELECTOR} #sms`;
+const OTP_SUCCESS_URL = /\/(?:portalserver\/HomePage|ng-portals(?:-bt)?\/rb\/he\/homepage)(?:[/?#]|$)/i;
+const MAX_OTP_ATTEMPTS = 2;
+type OtpDigit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
 
 // eslint-disable-next-line @typescript-eslint/no-namespace
 declare namespace window {
@@ -732,6 +739,7 @@ function getPossibleLoginResults(baseUrl: string) {
     `${baseUrl}/portalserver/HomePage`,
     `${baseUrl}/ng-portals-bt/rb/he/homepage`,
     `${baseUrl}/ng-portals/rb/he/homepage`,
+    // 'https://bcodes.bankhapoalim.co.il/ng-portals/rb/he/homepage',
   ];
   urls[LoginResults.InvalidPassword] = [
     `${baseUrl}/AUTHENTICATE/LOGON?flow=AUTHENTICATE&state=LOGON&errorcode=1.6&callme=false`,
@@ -750,7 +758,172 @@ function createLoginFields(credentials: ScraperSpecificCredentials) {
   ];
 }
 
-type ScraperSpecificCredentials = { userCode: string; password: string };
+function isNavigationContextError(error: unknown) {
+  return (
+    error instanceof Error &&
+    (error.message.includes('Execution context was destroyed') ||
+      error.message.includes('Cannot find context with specified id'))
+  );
+}
+
+async function getPageUrl(page: Page): Promise<string | null> {
+  try {
+    return await page.evaluate(() => document.location.href);
+  } catch (error) {
+    if (isNavigationContextError(error)) {
+      debug('Page navigation is replacing the execution context; retrying URL detection');
+      return null;
+    }
+
+    throw error;
+  }
+}
+
+async function enterOtpCode(page: Page, otpCode: string) {
+  await page.click(OTP_INPUT_SELECTOR);
+
+  for (const [index, digit] of [...otpCode].entries()) {
+    await page.keyboard.press(digit as OtpDigit);
+
+    if (index < otpCode.length - 1) {
+      await waitUntil(
+        () =>
+          page.evaluate(
+            expectedIndex => document.activeElement?.getAttribute('data-testid') === `separated-${expectedIndex}`,
+            index + 1,
+          ),
+        `waiting for OTP focus to advance to digit ${index + 2}`,
+      );
+    }
+  }
+
+  const inputLengths = await page.$$eval(`${OTP_MODAL_SELECTOR} input[data-testid^="separated-"]`, inputs =>
+    inputs.map(input => input.value.length),
+  );
+  if (inputLengths.length !== otpCode.length || inputLengths.some(length => length !== 1)) {
+    throw new Error('Hapoalim OTP input did not accept all code digits');
+  }
+}
+
+async function getOtpAlerts(page: Page) {
+  return page.evaluate(
+    errorSelector =>
+      Array.from(document.querySelectorAll<HTMLElement>(errorSelector)).map(alert => ({
+        text: alert.textContent?.replace(/\s+/g, ' ').trim() || '',
+        visible: !!(alert.offsetWidth || alert.offsetHeight || alert.getClientRects().length),
+      })),
+    OTP_ERROR_SELECTOR,
+  );
+}
+
+async function handleTwoFactor(page: Page, isHeadless: boolean, otpCodeRetriever?: () => Promise<string>) {
+  const initialUrl = (await getPageUrl(page)) ?? page.url();
+  debug('checking for OTP: initial URL=%s', initialUrl);
+  const loginOutcome = await waitUntil(
+    async () => {
+      try {
+        if (await page.$(OTP_MODAL_SELECTOR)) {
+          return 'otp';
+        }
+
+        const currentUrl = await getPageUrl(page);
+        return currentUrl && currentUrl !== initialUrl ? 'redirect' : false;
+      } catch (error) {
+        if (isNavigationContextError(error)) {
+          debug('Page navigation interrupted OTP modal detection');
+          return false;
+        }
+
+        throw error;
+      }
+    },
+    'waiting for login redirect or OTP screen',
+    30000,
+  );
+
+  if (loginOutcome !== 'otp') {
+    debug('OTP modal not shown; login completed at %s', await getPageUrl(page));
+    return;
+  }
+
+  debug('OTP modal detected');
+
+  if (!otpCodeRetriever) {
+    if (isHeadless) {
+      throw new Error('2FA required - cannot complete in headless mode without otpCodeRetriever');
+    }
+
+    debug('2FA screen detected - waiting for user to complete 2FA');
+    await waitUntil(
+      async () => {
+        const currentUrl = await getPageUrl(page);
+        return currentUrl ? OTP_SUCCESS_URL.test(currentUrl) : false;
+      },
+      'waiting for manual OTP verification',
+      120000,
+    );
+    return;
+  }
+
+  for (let attempt = 1; attempt <= MAX_OTP_ATTEMPTS; attempt++) {
+    await page.waitForSelector(OTP_INPUT_SELECTOR, { visible: true });
+    debug('OTP attempt %d/%d is ready', attempt, MAX_OTP_ATTEMPTS);
+    const otpCode = await otpCodeRetriever();
+    debug('OTP callback returned a five-digit code for attempt %d/%d', attempt, MAX_OTP_ATTEMPTS);
+    if (!/^\d{5}$/.test(otpCode)) {
+      throw new Error('Hapoalim OTP code must contain exactly five digits');
+    }
+
+    const alertsBeforeSubmit = await getOtpAlerts(page);
+    await enterOtpCode(page, otpCode);
+    debug('Submitting OTP attempt %d/%d', attempt, MAX_OTP_ATTEMPTS);
+    await page.click(OTP_SUBMIT_SELECTOR);
+
+    const verificationResult = await waitUntil(
+      async () => {
+        const currentUrl = await getPageUrl(page);
+        if (currentUrl && OTP_SUCCESS_URL.test(currentUrl)) {
+          debug('OTP attempt %d/%d reached success URL: %s', attempt, MAX_OTP_ATTEMPTS, currentUrl);
+          return 'success';
+        }
+        let alerts;
+        try {
+          alerts = await getOtpAlerts(page);
+        } catch (error) {
+          if (isNavigationContextError(error)) {
+            return false;
+          }
+
+          throw error;
+        }
+        const hasNewVisibleError = alerts.some(
+          alert => alert.visible && !alertsBeforeSubmit.some(previous => previous.text === alert.text),
+        );
+        const hasVisibleErrorChange =
+          alerts.some(alert => alert.visible) && JSON.stringify(alerts) !== JSON.stringify(alertsBeforeSubmit);
+        return hasNewVisibleError || hasVisibleErrorChange ? 'invalid' : false;
+      },
+      'waiting for OTP verification',
+      30000,
+    );
+
+    if (verificationResult === 'success') {
+      return;
+    }
+
+    if (attempt === MAX_OTP_ATTEMPTS) {
+      debug('OTP attempt %d/%d failed permanently', attempt, MAX_OTP_ATTEMPTS);
+      throw new Error('OTP verification failed after maximum retry attempts');
+    }
+
+    debug('OTP verification failed - requesting a new code');
+    await page.click(OTP_RESEND_SELECTOR);
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    debug('OTP resend requested; waiting for the next code');
+  }
+}
+
+type ScraperSpecificCredentials = { userCode: string; password: string; otpCodeRetriever?: () => Promise<string> };
 
 class HapoalimScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
   get baseUrl() {
@@ -762,7 +935,10 @@ class HapoalimScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials>
       loginUrl: `${this.baseUrl}/cgi-bin/poalwwwc?reqName=getLogonPage`,
       fields: createLoginFields(credentials),
       submitButtonSelector: '.login-btn',
-      postAction: async () => waitForRedirect(this.page),
+      postAction: async () => {
+        const isHeadless = !(this.options as any).showBrowser;
+        await handleTwoFactor(this.page, isHeadless, credentials.otpCodeRetriever);
+      },
       possibleResults: getPossibleLoginResults(this.baseUrl),
     };
   }

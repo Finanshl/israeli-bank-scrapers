@@ -15,7 +15,7 @@ module.exports = {
   },
   credentials: {
     // commented companies will be skipped automatically, uncomment those you wish to test
-    // hapoalim: { userCode: '', password: '' },
+    // hapoalim: { userCode: '', password: '', otpCodeRetriever: async () => '' },
     // leumi: { username: '', password: '' },
     // hapoalimBeOnline: { userCode: '', password: '' },
     // discount: { id: '', password: '', num: '' },

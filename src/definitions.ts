@@ -28,7 +28,7 @@ export enum CompanyTypes {
 export const SCRAPERS = {
   [CompanyTypes.hapoalim]: {
     name: 'Bank Hapoalim',
-    loginFields: ['userCode', PASSWORD_FIELD],
+    loginFields: ['userCode', PASSWORD_FIELD, 'otpCodeRetriever'],
   },
   [CompanyTypes.leumi]: {
     name: 'Bank Leumi',
