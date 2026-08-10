@@ -10,6 +10,18 @@ function getJsonHeaders() {
 }
 
 function assertAutomationNotBlocked(status: number, responseText: string | null, url: string) {
+  const cloudflareRayId = responseText?.match(/Cloudflare Ray ID:\s*<strong[^>]*>([^<]+)<\/strong>/i)?.[1];
+  if (
+    responseText &&
+    /Attention Required! \| Cloudflare|Sorry, you have been blocked|cf-error-details/i.test(responseText)
+  ) {
+    throw new Error(
+      `Cloudflare blocked access to the institute server. Status: ${status}, URL: ${url}${
+        cloudflareRayId ? `, Cloudflare Ray ID: ${cloudflareRayId}` : ''
+      }. Retry later from an approved network or contact the institute with the Ray ID.`,
+    );
+  }
+
   if (status === 429 || (responseText && /block automation|bot detection/i.test(responseText))) {
     throw new Error(
       `Automation detected and blocked by server. Status: ${status}, URL: ${url}. The site is actively blocking automated access. Consider: 1) Using showBrowser:true, 2) Adding longer delays, 3) Using residential proxies, 4) Running at different times of day`,
@@ -140,7 +152,7 @@ export async function fetchPostWithinPage<TResult>(
   } catch (e) {
     if (!ignoreErrors) {
       throw new Error(
-        `fetchPostWithinPage parse error: ${e instanceof Error ? `${e.message}\n${e.stack}` : String(e)}, url: ${url}, data: ${JSON.stringify(data)}, extraHeaders: ${JSON.stringify(extraHeaders)}, result: ${resultText}`,
+        `fetchPostWithinPage parse error: ${e instanceof Error ? `${e.message}\n${e.stack}` : String(e)}, url: ${url}, extraHeaders: ${JSON.stringify(extraHeaders)}, status: ${status}, result: ${resultText}`,
       );
     }
   }
