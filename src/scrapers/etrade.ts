@@ -1,17 +1,29 @@
 import { type Page } from 'puppeteer';
 import { DOLLAR_CURRENCY } from '../constants';
+import { ScraperProgressTypes } from '../definitions';
 import { getDebug } from '../helpers/debug';
 import { clickButton, fillInput } from '../helpers/elements-interactions';
-import { waitForRedirect, waitForUrl } from '../helpers/navigation';
+import { waitForUrl } from '../helpers/navigation';
 import { waitUntil } from '../helpers/waiting';
 import { type TransactionsAccount, type Security } from '../transactions';
 import { BaseScraperWithBrowser, LoginResults, type PossibleLoginResults } from './base-scraper-with-browser';
+// @ts-ignore - puppeteer-extra doesn't have types
+import puppeteerExtra from 'puppeteer-extra';
+// @ts-ignore - puppeteer-extra-plugin-stealth doesn't have types
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 
 const debug = getDebug('etrade');
 
 const OTP_PAGE_URL = /\/etx\/pxy\/login\/(?:sendotpcode|verifyotpcode|step-up)(?:[/?#]|$)/i;
 const ACCOUNTS_PAGE_URL = /\/etx\/hw\/(?:accounts|v2\/accountshome)(?:[/?#]|$)/i;
 const MAX_OTP_ATTEMPTS = 2;
+const LOGIN_SPINNER_SELECTOR = '[data-test-id="fullscreen-spinner"]';
+const LOGIN_ERROR_SELECTOR =
+  '[role="alert"], [aria-live="assertive"], .error, .alert, [id*="error" i], [class*="error" i]';
+
+const stealthPlugin = StealthPlugin();
+stealthPlugin.enabledEvasions.delete('user-agent-override');
+puppeteerExtra.use(stealthPlugin);
 
 // Helper function to round to 2 decimal places
 function roundToTwoDecimals(value: number): number {
@@ -26,7 +38,11 @@ function getPossibleLoginResults(baseUrl: string) {
     /\/etx\/hw\/accounts/i,
     /\/etx\/hw\/v2\/accountshome/i,
   ];
-  urls[LoginResults.InvalidPassword] = [`${baseUrl}/etx/pxy/login?error=true`, /error=true/i];
+  urls[LoginResults.InvalidPassword] = [
+    `${baseUrl}/etx/pxy/login?error=true`,
+    /error=true/i,
+    async options => Boolean(options?.page && (await hasInvalidCredentialsError(options.page))),
+  ];
   return urls;
 }
 
@@ -35,6 +51,91 @@ function createLoginFields(credentials: ScraperSpecificCredentials) {
     { selector: '#USER', value: credentials.username },
     { selector: '#password', value: credentials.password },
   ];
+}
+
+async function getVisibleLoginMessages(page: Page): Promise<string[]> {
+  return page.evaluate(errorSelectors => {
+    return Array.from(document.querySelectorAll<HTMLElement>(errorSelectors))
+      .filter(element => {
+        const style = window.getComputedStyle(element);
+        return style.display !== 'none' && style.visibility !== 'hidden';
+      })
+      .map(element => element.innerText.trim())
+      .filter(message => message && message !== 'section content is loading.');
+  }, LOGIN_ERROR_SELECTOR);
+}
+
+async function hasInvalidCredentialsError(page: Page): Promise<boolean> {
+  const messages = await getVisibleLoginMessages(page);
+  return messages.some(message =>
+    /(?:user id|password).*(?:incorrect|invalid)|(?:incorrect|invalid).*(?:user id|password)/i.test(message),
+  );
+}
+
+async function waitForLoginOutcome(page: Page, initialUrl: string): Promise<'navigation' | 'error' | 'complete'> {
+  let spinnerWasVisible = false;
+
+  return waitUntil(
+    async () => {
+      if (page.url() !== initialUrl) {
+        return 'navigation' as const;
+      }
+
+      const [spinnerVisible, messages] = await Promise.all([
+        page
+          .$eval(LOGIN_SPINNER_SELECTOR, element => {
+            const style = window.getComputedStyle(element);
+            return style.display !== 'none' && style.visibility !== 'hidden';
+          })
+          .catch(() => false),
+        getVisibleLoginMessages(page),
+      ]);
+      spinnerWasVisible ||= spinnerVisible;
+
+      if (messages.length) {
+        return 'error' as const;
+      }
+
+      return spinnerWasVisible && !spinnerVisible ? ('complete' as const) : false;
+    },
+    `waiting for E-Trade login outcome from ${initialUrl}`,
+    150000,
+    500,
+  );
+}
+
+async function populateDeviceToken(page: Page) {
+  const tokenLength = await page.evaluate(() => {
+    const tokenInput = document.querySelector<HTMLInputElement>('input[name="DeviceTokenFSO"]');
+    const devicePrint = (window as any).jQuery?.plugins?.util?.cyota?.DevicePrint;
+
+    if (!tokenInput || typeof devicePrint?.createDevicePrint !== 'function') {
+      return 0;
+    }
+
+    tokenInput.value ||= String(devicePrint.createDevicePrint());
+    return tokenInput.value.length;
+  });
+
+  if (!tokenLength) {
+    throw new Error('E-Trade device fingerprint could not be generated');
+  }
+
+  debug('Generated E-Trade device fingerprint (%d characters)', tokenLength);
+}
+
+async function logLoginFailure(page: Page) {
+  const details = await page
+    .evaluate(() => {
+      return {
+        title: document.title,
+        url: window.location.href,
+      };
+    })
+    .catch(() => ({ title: 'unavailable', url: page.url() }));
+  const messages = await getVisibleLoginMessages(page).catch(() => []);
+
+  debug('Login remained on the page. Title: %s; URL: %s; visible messages: %O', details.title, details.url, messages);
 }
 
 async function handleTwoFactor(page: Page, isHeadless: boolean, otpCodeRetriever?: () => Promise<string>) {
@@ -423,17 +524,96 @@ class ETradeScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
     return 'https://us.etrade.com';
   }
 
+  async initialize() {
+    this.emitProgress(ScraperProgressTypes.Initializing);
+
+    const { timeout, args, executablePath, showBrowser } = this.options as any;
+    const isCI = !process.env.DISPLAY && process.platform === 'linux';
+    const headless = isCI ? true : !showBrowser;
+    const requiredArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'];
+
+    debug(`launch a stealth browser with headless mode = ${headless}`);
+    const browser = await puppeteerExtra.launch({
+      env: this.options.verbose ? { DEBUG: '*', ...process.env } : undefined,
+      headless,
+      executablePath,
+      args: args ? [...requiredArgs, ...args] : requiredArgs,
+      timeout,
+    });
+
+    this.page = await browser.newPage();
+    (this as any).cleanups.push(async () => {
+      debug('closing the stealth browser');
+      await browser.close();
+    });
+
+    await this.page.setCacheEnabled(false);
+
+    if (this.options.defaultTimeout) {
+      this.page.setDefaultTimeout(this.options.defaultTimeout);
+    }
+
+    if (this.options.preparePage) {
+      debug("execute 'preparePage' interceptor provided in options");
+      await this.options.preparePage(this.page);
+    }
+
+    const viewport = this.options.viewportSize ?? { width: 1024, height: 768 };
+    debug(`set viewport to width ${viewport.width}, height ${viewport.height}`);
+    await this.page.setViewport(viewport);
+    debug('using launched browser user agent: %s', await browser.userAgent());
+    this.page.on('requestfailed', request => {
+      debug('Request failed: %s %s', request.failure()?.errorText, request.url());
+    });
+    this.page.on('response', response => {
+      const request = response.request();
+      if (request.method() === 'POST' && request.url().includes('/etx/pxy/login')) {
+        debug('Login response: %d %s', response.status(), response.url());
+      }
+    });
+  }
+
   getLoginOptions(credentials: ScraperSpecificCredentials) {
+    let loginInitialUrl: string | undefined;
+
     return {
       loginUrl: `${this.baseUrl}/etx/pxy/login`,
       fields: createLoginFields(credentials),
-      submitButtonSelector: '#mfaLogonButton',
+      checkReadiness: async () => {
+        await this.page.waitForSelector('#mfaLogonButton', { visible: true });
+      },
+      preAction: async () => {
+        await populateDeviceToken(this.page);
+      },
+      submitButtonSelector: async () => {
+        loginInitialUrl = this.page.url();
+        await this.page.click('#mfaLogonButton');
+      },
       postAction: async () => {
-        await waitForRedirect(this.page);
+        if (!loginInitialUrl) {
+          throw new Error('E-Trade login state was not captured before submission');
+        }
+
+        let outcome: 'navigation' | 'error' | 'complete';
+        try {
+          outcome = await waitForLoginOutcome(this.page, loginInitialUrl);
+        } catch (error) {
+          await logLoginFailure(this.page);
+          throw error;
+        }
+        debug('E-Trade login outcome: %s', outcome);
+
+        if (outcome !== 'navigation') {
+          await logLoginFailure(this.page);
+          return;
+        }
+
+        debug('Login navigation detected: %s', this.page.url());
         const isHeadless = !(this.options as any).showBrowser;
         await handleTwoFactor(this.page, isHeadless, credentials.otpCodeRetriever);
       },
       possibleResults: getPossibleLoginResults(this.baseUrl),
+      waitUntil: 'domcontentloaded' as const,
     };
   }
 
