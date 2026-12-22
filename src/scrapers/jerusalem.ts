@@ -7,7 +7,7 @@ import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 import { SHEKEL_CURRENCY } from '../constants';
 import { ScraperProgressTypes } from '../definitions';
 import { getDebug } from '../helpers/debug';
-import { waitUntilElementFound } from '../helpers/elements-interactions';
+import { clickButton, fillInput, waitUntilElementFound } from '../helpers/elements-interactions';
 import { TransactionStatuses, TransactionTypes, type Transaction, type TransactionsAccount } from '../transactions';
 import { BaseScraperWithBrowser, LoginResults, type LoginOptions } from './base-scraper-with-browser';
 import { type ScraperScrapingResult } from './interface';
@@ -367,21 +367,101 @@ async function fetchTransactions(page: Page, startDate: Moment): Promise<Transac
   return accounts;
 }
 
-/**
- * Waits for post-login page elements to appear or error messages.
- * Used to verify login completion before proceeding.
- * @param page - Puppeteer page instance
- */
-async function waitForPostLogin(page: Page): Promise<void> {
-  debug('Waiting for post-login page load...');
-  const currentUrl = page.url();
-  debug('Current URL after login: %s', currentUrl);
+const CAPTCHA_HOST = 'validate.perfdrive.com';
 
+function isCaptchaUrl(url: string): boolean {
+  return url.includes(CAPTCHA_HOST);
+}
+
+/** Blocks until the user solves the Radware captcha in the (headed) browser window. */
+async function waitForManualCaptcha(page: Page): Promise<void> {
+  debug('solve the CAPTCHA in the browser window, waiting (close the window to abort)');
+  await page.waitForFunction(
+    (host: string) => !window.location.href.includes(host) && document.readyState === 'complete',
+    { timeout: 0, polling: 1000 },
+    CAPTCHA_HOST,
+  );
+  debug('CAPTCHA cleared');
+}
+
+/** Runs in the browser: the bank asks for the characters in an image, which only the user can read. */
+function isImageChallengeShown(): boolean {
+  return /characters\s+as\s+they\s+appear\s+in\s+the\s+image/i.test(document.body.innerText);
+}
+
+/** Blocks until the user logs in using the (headed) browser window. */
+async function waitForManualLogin(page: Page): Promise<void> {
+  debug('image challenge shown, finish logging in using the browser window (close it to abort)');
+  const [successUrl] = getPossibleLoginResults()[LoginResults.Success] as RegExp[];
+  await page.waitForFunction(
+    (pattern: string) => new RegExp(pattern, 'i').test(window.location.href) && document.readyState === 'complete',
+    { timeout: 0, polling: 1000 },
+    successUrl.source,
+  );
+  debug('manual login completed');
+}
+
+/** Waits for the bank (or Radware) to respond to a login form submission. */
+async function waitForLoginResponse(page: Page): Promise<void> {
   await Promise.race([
     waitUntilElementFound(page, '.account-summary, .main-content, #mainContent', false, 60000),
     page.waitForSelector('.loginErrorMsgWrapper'),
     page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 60000 }),
   ]);
+}
+
+/** Fills the login form without submitting it. */
+async function fillLoginForm(page: Page, credentials: ScraperSpecificCredentials): Promise<void> {
+  for (const { selector, value } of createLoginFields(credentials)) {
+    await waitUntilElementFound(page, selector, true);
+    await fillInput(page, selector, value);
+  }
+}
+
+/**
+ * Waits for post-login page elements to appear or error messages.
+ * Used to verify login completion before proceeding.
+ * @param page - Puppeteer page instance
+ */
+async function waitForPostLogin(
+  page: Page,
+  canSolveCaptcha: boolean,
+  submitted: boolean,
+  credentials: ScraperSpecificCredentials,
+) {
+  debug('Waiting for post-login page load...');
+  debug('Current URL after login: %s', page.url());
+
+  if (submitted) {
+    await waitForLoginResponse(page);
+  }
+
+  while (canSolveCaptcha && isCaptchaUrl(page.url())) {
+    await waitForManualCaptcha(page);
+    // Radware sends us back to an empty login form, which may still be loading
+    if (!page.url().includes('/Login.aspx')) break;
+
+    await waitUntilElementFound(page, '#btnConnect', true, 60000);
+    await fillLoginForm(page, credentials);
+    if (await page.evaluate(isImageChallengeShown)) break;
+
+    debug('Submitting the login form again');
+    const response = waitForLoginResponse(page);
+    await clickButton(page, '#btnConnect');
+    await response;
+  }
+
+  if (canSolveCaptcha && page.url().includes('/Login.aspx')) {
+    // The message may render shortly after the page responds
+    const challenged = await page.waitForFunction(isImageChallengeShown, { timeout: 5000 }).then(
+      () => true,
+      () => false,
+    );
+    if (challenged) {
+      await fillLoginForm(page, credentials);
+      await waitForManualLogin(page);
+    }
+  }
 
   const finalUrl = page.url();
   debug('Final URL after wait: %s', finalUrl);
@@ -450,11 +530,22 @@ class JerusalemScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials
     );
   }
 
+  private canSolveCaptcha(): boolean {
+    const isCI = !process.env.DISPLAY && process.platform === 'linux';
+    return !isCI && !!(this.options as any).showBrowser;
+  }
+
   getLoginOptions(credentials: ScraperSpecificCredentials) {
+    let submitted = false;
     return {
       loginUrl: LOGIN_URL,
       fields: createLoginFields(credentials),
-      submitButtonSelector: '#btnConnect',
+      // Submitting without the image characters would count as another failed attempt
+      submitButtonSelector: async () => {
+        if (this.canSolveCaptcha() && (await this.page.evaluate(isImageChallengeShown))) return;
+        await clickButton(this.page, '#btnConnect');
+        submitted = true;
+      },
       checkReadiness: async () => {
         debug('Checking login page readiness');
 
@@ -462,6 +553,9 @@ class JerusalemScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials
         debug('Waiting for login form elements...');
 
         try {
+          if (this.canSolveCaptcha() && isCaptchaUrl(this.page.url())) {
+            await waitForManualCaptcha(this.page);
+          }
           await waitUntilElementFound(this.page, '#txtUsername', true, 30000);
           await waitUntilElementFound(this.page, '#txtPassword', true, 30000);
           await waitUntilElementFound(this.page, '#btnConnect', true, 30000);
@@ -484,7 +578,7 @@ class JerusalemScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials
           throw error;
         }
       },
-      postAction: async () => waitForPostLogin(this.page),
+      postAction: async () => waitForPostLogin(this.page, this.canSolveCaptcha(), submitted, credentials),
       possibleResults: getPossibleLoginResults(),
     };
   }
