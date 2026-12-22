@@ -1,6 +1,12 @@
 import moment, { type Moment } from 'moment';
-import { type Page } from 'puppeteer';
+import { type Page, type PuppeteerLifeCycleEvent } from 'puppeteer';
+// @ts-ignore - puppeteer-extra doesn't have types
+import puppeteerExtra from 'puppeteer-extra';
+// @ts-ignore - puppeteer-extra-plugin-stealth doesn't have types
+import StealthPlugin from 'puppeteer-extra-plugin-stealth';
 import { DOLLAR_CURRENCY, EURO_CURRENCY, SHEKEL_CURRENCY } from '../constants';
+import { ScraperProgressTypes } from '../definitions';
+import { maskHeadlessUserAgent } from '../helpers/browser';
 import getAllMonthMoments from '../helpers/dates';
 import { getDebug } from '../helpers/debug';
 import { clickButton, elementPresentOnPage, waitUntilElementFound } from '../helpers/elements-interactions';
@@ -21,6 +27,11 @@ import {
   type PossibleLoginResults,
 } from './base-scraper-with-browser';
 import { type ScraperOptions } from './interface';
+
+// Configure stealth plugin to get past Radware anti-bot detection
+const stealthPlugin = StealthPlugin();
+stealthPlugin.enabledEvasions.delete('user-agent-override');
+puppeteerExtra.use(stealthPlugin);
 
 const debug = getDebug('max');
 
@@ -51,6 +62,9 @@ const HOME_PAGE_DATA_URL = `${BASE_WELCOME_URL}/api/registered/getHomePageData`;
 const LOGIN_URL = `${BASE_WELCOME_URL}/login`;
 const PASSWORD_EXPIRED_URL = `${BASE_WELCOME_URL}/renew-password`;
 const SUCCESS_URL = `${BASE_WELCOME_URL}/homepage/personal`;
+const PERSONAL_AREA_SELECTOR = '.personal-area > a.go-to-personal-area';
+// Max may land on the ReturnURL (/homepage?...) instead of SUCCESS_URL
+const LOGGED_IN_URL_REGEX = /^https:\/\/www\.max\.co\.il\/homepage([/?]|$)/i;
 
 enum MaxPlanName {
   Normal = 'רגילה',
@@ -97,6 +111,43 @@ interface HomePageDataResult {
       Cards?: HomePageCard[];
     };
   };
+}
+
+const BOT_DETECTED_MESSAGE = 'Bot detection triggered (Radware captcha page) - aborting';
+const BOT_DETECTION_MARKERS = [
+  'Radware Captcha Page',
+  'you are a bot',
+  'Application Initialization Failed',
+  'botmanager_support@radware.com',
+];
+
+async function isBotDetectionPage(page: Page): Promise<boolean> {
+  try {
+    const content = await page.content();
+    return BOT_DETECTION_MARKERS.some(marker => content.includes(marker));
+  } catch {
+    // page.content() throws while a navigation is in progress
+    return false;
+  }
+}
+
+async function failOnBotDetection<T>(page: Page, action: () => Promise<T>): Promise<T> {
+  let done = false;
+  const watcher = (async (): Promise<never> => {
+    while (!done) {
+      if (await isBotDetectionPage(page)) {
+        debug('Bot detection page detected');
+        throw new Error(BOT_DETECTED_MESSAGE);
+      }
+      await sleep(1000);
+    }
+    return new Promise<never>(() => {});
+  })();
+  try {
+    return await Promise.race([action(), watcher]);
+  } finally {
+    done = true;
+  }
 }
 
 const categories = new Map<number, string>();
@@ -372,7 +423,7 @@ async function fetchTransactions(page: Page, options: ScraperOptions) {
 
 function getPossibleLoginResults(page: Page): PossibleLoginResults {
   const urls: PossibleLoginResults = {};
-  urls[LoginResults.Success] = [SUCCESS_URL];
+  urls[LoginResults.Success] = [SUCCESS_URL, LOGGED_IN_URL_REGEX];
   urls[LoginResults.ChangePassword] = [PASSWORD_EXPIRED_URL];
   urls[LoginResults.InvalidPassword] = [
     async () => {
@@ -397,36 +448,150 @@ function createLoginFields(credentials: ScraperSpecificCredentials) {
 type ScraperSpecificCredentials = { username: string; password: string };
 
 class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
+  async initialize() {
+    // A caller-supplied browser takes precedence over the stealth launch
+    if ('browser' in this.options || 'browserContext' in this.options) {
+      await super.initialize();
+      return;
+    }
+
+    this.emitProgress(ScraperProgressTypes.Initializing);
+
+    const { timeout, args, executablePath } = this.options as any;
+    const headless = this.isHeadless();
+    // Sandbox flags are only needed on Linux/CI
+    const requiredArgs =
+      process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : [];
+
+    debug(`launch a stealth browser with headless mode = ${headless}`);
+    const browser = await puppeteerExtra.launch({
+      headless,
+      executablePath,
+      args: args ? [...requiredArgs, ...args] : requiredArgs,
+      ignoreDefaultArgs: ['--enable-automation'],
+      defaultViewport: null,
+      timeout,
+    });
+
+    this.page = (await browser.newPage()) as any;
+    (this as any).cleanups = (this as any).cleanups || [];
+    (this as any).cleanups.push(async () => {
+      debug('closing the stealth browser');
+      await browser.close();
+    });
+
+    if (this.options.defaultTimeout) {
+      this.page.setDefaultTimeout(this.options.defaultTimeout);
+    }
+
+    if (this.options.preparePage) {
+      await this.options.preparePage(this.page);
+    }
+
+    await maskHeadlessUserAgent(this.page);
+
+    // An HTML reply from an API endpoint is how Radware blocks background requests
+    this.page.on('response', response => {
+      const { origin, pathname } = new URL(response.url());
+      const isHtml = response.headers()['content-type']?.includes('text/html');
+      if (pathname.startsWith('/api/') && (isHtml || !response.ok())) {
+        debug('suspicious API response: %d %s%s (html: %s)', response.status(), origin, pathname, !!isHtml);
+      }
+    });
+  }
+
   getLoginOptions(credentials: ScraperSpecificCredentials): LoginOptions {
     return {
       loginUrl: LOGIN_URL,
       fields: createLoginFields(credentials),
       submitButtonSelector: 'app-user-login-form .general-button.send-me-code',
-      preAction: async () => {
-        if (await elementPresentOnPage(this.page, '#closePopup')) {
-          await clickButton(this.page, '#closePopup');
-        }
-        await clickButton(this.page, '.personal-area > a.go-to-personal-area');
-        if (await elementPresentOnPage(this.page, '.login-link#private')) {
-          await clickButton(this.page, '.login-link#private');
-        }
-        // Try twice in case it can't find it the first time
+      preAction: () =>
+        this.guardBotDetection(
+          () => this.loginPreAction(),
+          async () => {
+            await this.navigateTo(LOGIN_URL, 'domcontentloaded');
+            await this.loginPreAction();
+          },
+        ),
+      checkReadiness: () => {
+        const waitForHome = () => waitUntilElementFound(this.page, PERSONAL_AREA_SELECTOR, true);
+        return this.guardBotDetection(waitForHome, waitForHome);
+      },
+      postAction: async () => {
         try {
-          await waitUntilElementFound(this.page, '#login-password-link', true, 10000);
-        } catch {
-          await sleep(1000);
-          await waitUntilElementFound(this.page, '#login-password-link', true, 10000);
+          await failOnBotDetection(this.page, () => redirectOrDialog(this.page));
+        } catch (e) {
+          if (this.isHeadless()) throw e;
+          await this.waitForManualLogin();
         }
-        await clickButton(this.page, '#login-password-link');
-        await waitUntilElementFound(this.page, '#login-password.tab-pane.active app-user-login-form', true);
       },
-      checkReadiness: async () => {
-        await waitUntilElementFound(this.page, '.personal-area > a.go-to-personal-area', true);
-      },
-      postAction: async () => redirectOrDialog(this.page),
       possibleResults: getPossibleLoginResults(this.page),
       waitUntil: 'domcontentloaded',
     };
+  }
+
+  async navigateTo(url: string, waitUntil?: PuppeteerLifeCycleEvent, retries?: number): Promise<void> {
+    try {
+      await super.navigateTo(url, waitUntil, retries);
+    } catch (e) {
+      // The block page may come with an error status, which must not close a headed browser
+      if (this.isHeadless() || !(await isBotDetectionPage(this.page))) throw e;
+    }
+  }
+
+  private isHeadless(): boolean {
+    const isCI = !process.env.DISPLAY && process.platform === 'linux';
+    return isCI || !(this.options as any).showBrowser;
+  }
+
+  private async guardBotDetection(action: () => Promise<void>, afterSolve: () => Promise<void>) {
+    try {
+      await failOnBotDetection(this.page, action);
+    } catch (e) {
+      if (this.isHeadless() || !(await isBotDetectionPage(this.page))) throw e;
+      await this.waitForManualCaptcha();
+      await afterSolve();
+    }
+  }
+
+  private async waitForManualCaptcha() {
+    // "Application Initialization Failed" has no CAPTCHA until reloaded
+    if (!(await this.page.$('.h-captcha'))) {
+      await this.page.reload({ waitUntil: 'domcontentloaded' });
+    }
+    debug('solve the CAPTCHA in the browser window, waiting (close the window to abort)');
+    await this.page.waitForSelector(PERSONAL_AREA_SELECTOR, { visible: true, timeout: 0 });
+    debug('CAPTCHA cleared');
+  }
+
+  private async waitForManualLogin() {
+    debug('automatic login stalled, finish logging in using the browser window (close it to abort)');
+    await this.page.waitForFunction(
+      (loggedIn: string, expired: string) =>
+        new RegExp(loggedIn, 'i').test(window.location.href) || window.location.href.startsWith(expired),
+      { timeout: 0, polling: 1000 },
+      LOGGED_IN_URL_REGEX.source,
+      PASSWORD_EXPIRED_URL,
+    );
+  }
+
+  private async loginPreAction() {
+    if (await elementPresentOnPage(this.page, '#closePopup')) {
+      await clickButton(this.page, '#closePopup');
+    }
+    await clickButton(this.page, PERSONAL_AREA_SELECTOR);
+    if (await elementPresentOnPage(this.page, '.login-link#private')) {
+      await clickButton(this.page, '.login-link#private');
+    }
+    // Try twice in case it can't find it the first time
+    try {
+      await waitUntilElementFound(this.page, '#login-password-link', true, 10000);
+    } catch {
+      await sleep(1000);
+      await waitUntilElementFound(this.page, '#login-password-link', true, 10000);
+    }
+    await clickButton(this.page, '#login-password-link');
+    await waitUntilElementFound(this.page, '#login-password.tab-pane.active app-user-login-form', true);
   }
 
   async fetchData() {
