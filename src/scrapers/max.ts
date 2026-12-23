@@ -462,12 +462,13 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
     // Sandbox flags are only needed on Linux/CI
     const requiredArgs =
       process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : [];
+    const windowArgs = headless ? [] : ['--start-maximized'];
 
     debug(`launch a stealth browser with headless mode = ${headless}`);
     const browser = await puppeteerExtra.launch({
       headless,
       executablePath,
-      args: args ? [...requiredArgs, ...args] : requiredArgs,
+      args: [...requiredArgs, ...windowArgs, ...(args ?? [])],
       ignoreDefaultArgs: ['--enable-automation'],
       defaultViewport: null,
       timeout,
@@ -548,20 +549,41 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
     try {
       await failOnBotDetection(this.page, action);
     } catch (e) {
-      if (this.isHeadless() || !(await isBotDetectionPage(this.page))) throw e;
+      // The content check alone fails while the block page is still redirecting
+      const blocked = (e as Error).message === BOT_DETECTED_MESSAGE || (await isBotDetectionPage(this.page));
+      if (this.isHeadless() || !blocked) throw e;
       await this.waitForManualCaptcha();
       await afterSolve();
     }
   }
 
   private async waitForManualCaptcha() {
-    // "Application Initialization Failed" has no CAPTCHA until reloaded
-    if (!(await this.page.$('.h-captcha'))) {
-      await this.page.reload({ waitUntil: 'domcontentloaded' });
+    // "Application Initialization Failed" has no CAPTCHA unless it redirects or is reloaded
+    try {
+      await this.page.waitForSelector('.h-captcha', { timeout: 5000 });
+    } catch {
+      await this.page
+        .reload({ waitUntil: 'domcontentloaded' })
+        .catch((e: Error) => debug('reload interrupted: %s', e.message));
     }
     debug('solve the CAPTCHA in the browser window, waiting (close the window to abort)');
+    await this.resizeWindow().catch((e: Error) => debug('could not resize the window: %s', e.message));
     await this.page.waitForSelector(PERSONAL_AREA_SELECTOR, { visible: true, timeout: 0 });
     debug('CAPTCHA cleared');
+  }
+
+  // The CAPTCHA widget can stay unclickable until the window is resized or moved
+  private async resizeWindow() {
+    await this.page.waitForSelector('.h-captcha iframe', { timeout: 15000 }).catch(() => debug('no CAPTCHA widget'));
+    await sleep(1000);
+    await this.page.bringToFront();
+    const session = await this.page.createCDPSession();
+    const { windowId } = await session.send('Browser.getWindowForTarget');
+    for (const windowState of ['normal', 'maximized'] as const) {
+      await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
+      await sleep(500);
+    }
+    await session.detach();
   }
 
   private async waitForManualLogin() {
